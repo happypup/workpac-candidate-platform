@@ -1,0 +1,80 @@
+# Infrastructure pipeline — separate from the app pipeline so a routine code ship
+# never drags infra changes (and vice versa). PRs get fmt + validate + plan;
+# merges apply per environment, with approvals gating staging and prod.
+trigger:
+  branches:
+    include: [main]
+  paths:
+    include:
+      - infra/*
+
+pr:
+  branches:
+    include: [main]
+  paths:
+    include:
+      - infra/*
+
+variables:
+  - name: serviceConnection
+    value: workpac-azure-oidc
+  - name: TF_VERSION
+    value: 1.9.5
+
+stages:
+  - stage: Validate
+    displayName: fmt · validate · plan (dev)
+    jobs:
+      - job: plan
+        pool: { vmImage: ubuntu-latest }
+        steps:
+          - script: |
+              wget -qO tf.zip https://releases.hashicorp.com/terraform/$(TF_VERSION)/terraform_$(TF_VERSION)_linux_amd64.zip
+              unzip -o tf.zip -d $(Agent.ToolsDirectory)/terraform
+              echo "##vso[task.prependpath]$(Agent.ToolsDirectory)/terraform"
+            displayName: Install Terraform
+          - script: terraform -chdir=infra/envs/dev fmt -check -recursive infra
+            displayName: terraform fmt -check
+          - task: AzureCLI@2
+            displayName: validate + plan
+            inputs:
+              azureSubscription: $(serviceConnection)
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                export ARM_USE_OIDC=true
+                cd infra/envs/dev
+                terraform init -input=false
+                terraform validate
+                terraform plan -input=false -out=tfplan
+
+  # Apply on merge to main. Each env is its own state; approvals gate staging/prod.
+  - ${{ each env in split('dev,staging,prod', ',') }}:
+      - stage: Apply_${{ env }}
+        displayName: Apply ${{ env }}
+        condition: and(succeeded(), eq(variables['Build.Reason'], 'IndividualCI'))
+        jobs:
+          - deployment: apply
+            environment: applications-${{ env }} # required-reviewer checks gate staging/prod
+            pool: { vmImage: ubuntu-latest }
+            strategy:
+              runOnce:
+                deploy:
+                  steps:
+                    - checkout: self
+                    - script: |
+                        wget -qO tf.zip https://releases.hashicorp.com/terraform/$(TF_VERSION)/terraform_$(TF_VERSION)_linux_amd64.zip
+                        unzip -o tf.zip -d $(Agent.ToolsDirectory)/terraform
+                        echo "##vso[task.prependpath]$(Agent.ToolsDirectory)/terraform"
+                      displayName: Install Terraform
+                    - task: AzureCLI@2
+                      displayName: terraform apply (${{ env }})
+                      inputs:
+                        azureSubscription: $(serviceConnection)
+                        scriptType: bash
+                        scriptLocation: inlineScript
+                        inlineScript: |
+                          export ARM_USE_OIDC=true
+                          cd infra/envs/${{ env }}
+                          terraform init -input=false
+                          terraform apply -input=false -auto-approve

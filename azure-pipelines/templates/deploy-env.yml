@@ -1,0 +1,98 @@
+# Reusable deployment stage for one environment.
+# Build-once-promote: the SAME image digest from CI is imported into the env's ACR,
+# migrations run as a discrete step, then a blue/green revision flip.
+parameters:
+  - name: environment        # dev | staging | prod
+    type: string
+  - name: dependsOn
+    type: object
+    default: []
+  - name: serviceConnection  # Azure DevOps service connection (OIDC / workload identity)
+    type: string
+
+stages:
+  - stage: Deploy_${{ parameters.environment }}
+    displayName: Deploy ${{ parameters.environment }}
+    dependsOn: ${{ parameters.dependsOn }}
+    variables:
+      - group: applications-${{ parameters.environment }} # acrName, sqlConnection, resourceGroup, appName
+    jobs:
+      - deployment: deploy
+        displayName: Deploy to ${{ parameters.environment }}
+        # An ADO Environment with required-reviewer checks gates prod (and staging).
+        environment: applications-${{ parameters.environment }}
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - download: current
+                  artifact: efbundle
+
+                # Promote the exact image built in CI (same digest) into this env's registry.
+                - task: AzureCLI@2
+                  displayName: Import image (build-once-promote)
+                  inputs:
+                    azureSubscription: ${{ parameters.serviceConnection }}
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      az acr import \
+                        --name $(acrName) \
+                        --source $(sourceImage) \
+                        --image applications-api:$(Build.SourceVersion) \
+                        --force
+
+                # Discrete migration step — BEFORE the new revision takes traffic.
+                - task: AzureCLI@2
+                  displayName: Apply EF Core migrations
+                  inputs:
+                    azureSubscription: ${{ parameters.serviceConnection }}
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      chmod +x $(Pipeline.Workspace)/efbundle/efbundle
+                      $(Pipeline.Workspace)/efbundle/efbundle --connection "$(sqlConnection)"
+
+                # Blue/green: deploy new revision at 0% traffic.
+                - task: AzureCLI@2
+                  displayName: Deploy new revision (0% traffic)
+                  inputs:
+                    azureSubscription: ${{ parameters.serviceConnection }}
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      az containerapp update \
+                        --name $(appName) --resource-group $(resourceGroup) \
+                        --image $(acrName).azurecr.io/applications-api:$(Build.SourceVersion) \
+                        --revision-suffix s$(Build.SourceVersion)
+                      az containerapp ingress traffic set \
+                        --name $(appName) --resource-group $(resourceGroup) \
+                        --revision-weight latest=0
+
+                # Smoke-test the new revision before shifting traffic.
+                - task: AzureCLI@2
+                  displayName: Smoke test new revision
+                  inputs:
+                    azureSubscription: ${{ parameters.serviceConnection }}
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      FQDN=$(az containerapp revision list --name $(appName) --resource-group $(resourceGroup) \
+                        --query "[?properties.active && properties.trafficWeight==\`0\`].properties.fqdn | [0]" -o tsv)
+                      for i in $(seq 1 10); do
+                        code=$(curl -s -o /dev/null -w "%{http_code}" "https://$FQDN/health/ready") && [ "$code" = "200" ] && exit 0
+                        sleep 5
+                      done
+                      echo "Smoke test failed"; exit 1
+
+                # Flip 100% of traffic to the new revision (rollback = flip back).
+                - task: AzureCLI@2
+                  displayName: Shift traffic to new revision
+                  inputs:
+                    azureSubscription: ${{ parameters.serviceConnection }}
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      az containerapp ingress traffic set \
+                        --name $(appName) --resource-group $(resourceGroup) \
+                        --revision-weight latest=100

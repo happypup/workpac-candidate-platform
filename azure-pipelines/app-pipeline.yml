@@ -1,0 +1,105 @@
+# Application pipeline: CI (build/test/scan/image) then build-once-promote CD
+# through dev → staging → prod, with a manual approval gate before prod.
+# Source lives in Azure Repos in production; this repo is the GitHub submission copy.
+trigger:
+  branches:
+    include: [main]
+  paths:
+    include:
+      - src/*
+      - azure-pipelines/*
+
+variables:
+  - name: serviceConnection
+    value: workpac-azure-oidc # OIDC / workload-identity federation — no stored secrets
+  - name: buildAcr
+    value: craplicationsdev
+  - name: sourceImage
+    value: craplicationsdev.azurecr.io/applications-api:$(Build.SourceVersion)
+
+stages:
+  # -------------------- CI --------------------
+  - stage: CI
+    displayName: Build · Test · Scan · Image
+    jobs:
+      - job: build_test
+        displayName: Build, test, scan, push image
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - task: UseDotNet@2
+            inputs:
+              packageType: sdk
+              version: 9.0.x
+
+          - script: dotnet restore src/WorkPac.Applications.sln
+            displayName: Restore
+
+          - script: dotnet build src/WorkPac.Applications.sln -c Release --no-restore
+            displayName: Build
+
+          - script: |
+              dotnet test src/WorkPac.Applications.sln -c Release --no-build \
+                --logger trx --collect:"XPlat Code Coverage"
+            displayName: Unit + integration + architecture tests
+
+          - task: PublishTestResults@2
+            condition: succeededOrFailed()
+            inputs:
+              testResultsFormat: VSTest
+              testResultsFiles: "**/*.trx"
+
+          # SCA: fail the build on known-vulnerable dependencies.
+          - script: |
+              dotnet list src/WorkPac.Applications.sln package --vulnerable --include-transitive \
+                | tee vuln.txt
+              ! grep -q "has the following vulnerable packages" vuln.txt
+            displayName: Dependency scan (SCA)
+
+          # SAST: Microsoft Security DevOps (CodeQL/credscan) — runs in CI, blocking.
+          - task: MicrosoftSecurityDevOps@1
+            displayName: SAST (Microsoft Security DevOps)
+
+          # Produce the EF migration bundle the CD stage applies as a discrete step.
+          - script: |
+              dotnet tool install --global dotnet-ef
+              export PATH="$PATH:$HOME/.dotnet/tools"
+              dotnet ef migrations bundle \
+                --project src/Infrastructure --startup-project src/Api \
+                --configuration Release --self-contained -r linux-x64 \
+                --output $(Build.ArtifactStagingDirectory)/efbundle/efbundle
+            displayName: Build EF migrations bundle
+
+          - publish: $(Build.ArtifactStagingDirectory)/efbundle
+            artifact: efbundle
+
+          # Build once; tag by immutable git SHA; push to the build registry.
+          - task: AzureCLI@2
+            displayName: Build & push image
+            inputs:
+              azureSubscription: $(serviceConnection)
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                az acr login --name $(buildAcr)
+                docker build -t $(sourceImage) -f src/Api/Dockerfile src
+                docker push $(sourceImage)
+
+  # -------------------- CD: build-once-promote --------------------
+  - template: templates/deploy-env.yml
+    parameters:
+      environment: dev
+      dependsOn: [CI]
+      serviceConnection: $(serviceConnection)
+
+  - template: templates/deploy-env.yml
+    parameters:
+      environment: staging
+      dependsOn: [Deploy_dev]
+      serviceConnection: $(serviceConnection)
+
+  - template: templates/deploy-env.yml
+    parameters:
+      environment: prod
+      dependsOn: [Deploy_staging]
+      serviceConnection: $(serviceConnection)

@@ -189,6 +189,9 @@ flowchart TB
     candidate ~~~ jobs ~~~ apps ~~~ matching
 ```
 
+The **Applications Service** is the one fleshed out in detail for Part 2 — see
+[API.md](./API.md), with a working prototype in [`src/`](./src).
+
 ### Platform pieces (named, not built here)
 
 Identity & Access (Entra ID / B2C — and where the thin `Recruiter` reference

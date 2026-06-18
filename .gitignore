@@ -1,0 +1,21 @@
+# .NET
+bin/
+obj/
+*.user
+
+# Local prototype database
+*.db
+*.db-shm
+*.db-wal
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+tfplan
+crash.log
+
+# OS / editor
+.DS_Store
+.vs/
+.idea/
