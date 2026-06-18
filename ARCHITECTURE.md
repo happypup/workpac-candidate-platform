@@ -137,4 +137,46 @@ A client has many jobs (see Job).
 - `Id`
 - `Name`
 - `Email`
-</content>
+
+## Service split
+
+A container is not a service. We split where there is a distinct reason to
+**deploy, scale, or own** independently — not one service per entity. Three
+facts from [WORKFLOW.md](./WORKFLOW.md) drive the cut:
+
+- Write load is tiny (~170/hour) → the transactional side does **not** need to
+  scale.
+- The 1.5M-candidate search is the real scaling axis → matching must be
+  separable.
+- Candidate always applies → there is **one write path** for applications, which
+  wants a single owner.
+
+```mermaid
+flowchart TB
+    candidate["<b>Candidate Service</b><br/>Candidate · Document"]
+
+    jobs["<b>Jobs Service</b><br/>Client · Job"]
+
+    apps["<b>Applications Service ★</b><br/>JobApplication · StatusHistory · Placement"]
+
+    matching["<b>Matching Service</b><br/>search index (owns no data)"]
+
+    candidate ~~~ jobs ~~~ apps ~~~ matching
+```
+
+### Platform pieces (named, not built here)
+
+Identity & Access (Entra ID / B2C — and where the thin `Recruiter` reference
+lives, so it is not its own service), Notifications, Blob storage for documents,
+and an event bus.
+
+### Boundary calls worth flagging
+
+- **Fold Client → Jobs, fold Recruiter → Identity.** Both are thin entities that
+  earn nothing from a dedicated service. Resisting one-service-per-entity is the
+  point.
+- **Sync for queries, events for downstream.** Matching reads job/candidate data
+  synchronously; status-change and "Placement created" events flow over the bus
+  to payroll, notifications, and to reindex matching — so the index stays fresh
+  without coupling the write path to it.
+
