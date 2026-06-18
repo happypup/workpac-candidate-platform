@@ -157,7 +157,7 @@ flowchart TB
 
     jobs["<b>Jobs Service</b><br/>Client · Job"]
 
-    apps["<b>Applications Service ★</b><br/>JobApplication · StatusHistory · Placement"]
+    apps["<b>Applications Service</b><br/>JobApplication · StatusHistory · Placement"]
 
     matching["<b>Matching Service</b><br/>search index (owns no data)"]
 
@@ -179,4 +179,125 @@ and an event bus.
   synchronously; status-change and "Placement created" events flow over the bus
   to payroll, notifications, and to reindex matching — so the index stays fresh
   without coupling the write path to it.
+
+## Event bus
+
+The backbone for everything downstream. The write path publishes **domain
+events**; consumers react at their own pace, so the transactional side never
+blocks on them. **Azure Service Bus** (topics + subscriptions).
+
+Core events: `ApplicationStatusChanged`, `PlacementCreated`, `CandidateUpdated`,
+`JobUpdated`.
+
+Delivery is **at-least-once**, so every consumer is **idempotent on the event
+id**. Failures retry with backoff, then dead-letter for replay — never silent
+loss. Matching, payroll, notifications, and integrations are all just
+subscribers on this bus; adding one is a new subscription, not a change to the
+write path.
+
+## Matching
+
+A **search/ranking service, not a data store** — it owns no data. The index is
+built from Candidate and Job data arriving as `CandidateUpdated` / `JobUpdated`
+events off the bus, so it runs on **eventual consistency**: a suggestion list
+doesn't need to be accurate to the second. It never writes an application —
+**matching only suggests; the candidate always applies.** The same index answers
+both directions: job → candidates ("find staff") and candidate → jobs ("jobs for
+you").
+
+A match runs in two stages:
+
+| Stage | Purpose | Signals |
+|---|---|---|
+| **1 — Hard filters** | Cut 1.5M to the eligible few (knockouts) | right-to-work; required tickets held **and not expired before `StartDate`**; commutable distance; available by start |
+| **2 — Soft scoring** | Rank the survivors, return top N | skills overlap; proximity; availability; reliability / past placements |
+
+Scoring starts as a **transparent weighted sum** so recruiters see the *why*
+("all tickets, 12 km away, available Monday"); it can graduate later to a model
+trained on which suggestions became placements (the `PlacementCreated` event
+closes that loop).
+
+```mermaid
+flowchart LR
+    bus(["Event bus"]) -- "Candidate/Job updated" --> index[("Azure AI Search index")]
+    job["Job or Candidate"] --> filter["1 · Hard filters"]
+    index --> filter
+    filter --> rank["2 · Soft scoring"]
+    rank --> out["Ranked suggestions"]
+```
+
+**Why it's its own service / how it scales.** **Azure AI Search** gives the two
+stages out of the box — filter clauses, geo-distance, and scoring profiles.
+1.5M documents is small for a search engine, so the scaling axis is query volume,
+not index size: stateless query nodes replica-scale independently of the tiny
+transactional write path.
+
+## Integrations
+
+Other systems the platform exchanges business data with. Distinct from the
+platform pieces above: **a platform piece is infra we lean on (Entra, Blob, the
+bus); an integration is a system we exchange business data with and do not
+own.** The assignment asks which we'd *expect* — for a labour-hire,
+employer-of-record agency, these are not optional:
+
+| System | Direction | Data crossing the boundary | Wiring |
+|---|---|---|---|
+| **Payroll / pay-and-bill** | Out | `Placement` (candidate, job, start date, pay rate) | Event |
+| **Right-to-work & checks** (VEVO, police, ticket/licence) | Out → callback | Verification request → `RightToWork` / `Document.VerifiedStatus` result | Request + async callback |
+| **Job boards** (Seek, Indeed, LinkedIn) | Bidirectional | `Job` posts out; applications in | Out event / in webhook |
+| **Client VMS** (Fieldglass, Beeline) | Bidirectional | Jobs in; candidate submissions + status out | Sync API + status events |
+| **E-signature** (DocuSign) | Out → callback | Contract/induction at Mobilisation → signed-doc result | Request + async callback |
+| **Notifications** (email/SMS — ACS/Twilio) | Out | Candidate/recruiter messages on status change | Event |
+
+```mermaid
+flowchart LR
+    subgraph platform["WorkPac Platform"]
+        apps["Applications Service"]
+        jobs["Jobs Service"]
+        cand["Candidate Service"]
+        bus(["Event bus"])
+    end
+
+    apps -- "Placement created" --> payroll["Payroll"]
+    apps -- status change --> notif["Notifications"]
+    cand -- verify --> checks["Right-to-work / checks"]
+    apps -- send / signed --> esign["E-signature"]
+    jobs <--> boards["Job boards"]
+    jobs <--> vms["Client VMS"]
+
+    apps --> bus
+    bus --> payroll
+    bus --> notif
+```
+
+### Contract sketch
+
+Three wiring patterns cover every row; the column above just says which each uses.
+
+- **Event-out (payroll, notifications).** We publish a domain event
+  (`PlacementCreated`, `ApplicationStatusChanged`) to the bus; the integration
+  consumes at its own pace. The write path never blocks on the integration being
+  up. Events carry a stable event id so consumers are **idempotent** — payroll
+  must not double-pay if an event is redelivered. Failures retry with backoff,
+  then land in a dead-letter queue for replay, not data loss.
+- **Request + async callback (checks, e-signature).** We POST a request and get
+  back a correlation id; the result arrives later via webhook. We persist the
+  correlation id against the `Document` / `JobApplication` so the callback can be
+  matched back. Callbacks are **authenticated** (signature/HMAC) and idempotent
+  on the correlation id. A request with no callback inside an SLA window is
+  swept and retried.
+- **Bidirectional sync (job boards, client VMS).** Outbound is an event the same
+  as payroll; inbound is a webhook/poll into an **anti-corruption layer** — one
+  adapter per provider that maps their schema to ours, so a Seek or Fieldglass
+  field change never leaks past the adapter. Inbound applications are
+  deduplicated on (candidate, job) before they hit the Applications Service.
+
+### Boundary call worth flagging
+
+**Integrations attach to the bus, not the write path.** Almost every integration
+is a producer or consumer on the event bus we already have — so adding one (a new
+job board, a second payroll for a region) is a new subscriber, not a change to
+the Applications Service. The two that can't be events — checks and e-signature,
+because they answer later — use the correlation-id callback pattern rather than
+holding a request open.
 
