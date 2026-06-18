@@ -150,10 +150,16 @@ index. Matching then suggests jobs; when the candidate confirms one, a
 job-specific `JobApplication` is created — same single write path, no half-formed
 applications carrying a null `JobRef`. "Candidate always applies" still holds.
 
-### Recruiter Container
+### Recruiter — referenced, not owned
 
-**Recruiter**
-- `Id`
+A recruiter is a **system user**, not platform-owned business data. Identity and
+profile live in **Entra ID** (see Platform pieces); the platform only holds a
+soft `RecruiterRef` (the Entra user id) on `JobApplication`. The fields below are
+the **shape we read back from Entra** behind that reference — not a container the
+platform stores or runs a service for.
+
+**Recruiter** (projection of the Entra user)
+- `Id` — Entra user/object id
 - `Name`
 - `Email`
 
@@ -191,13 +197,19 @@ and an event bus.
 
 ### Boundary calls worth flagging
 
-- **Fold Client → Jobs, fold Recruiter → Identity.** Both are thin entities that
-  earn nothing from a dedicated service. Resisting one-service-per-entity is the
-  point.
-- **Sync for queries, events for downstream.** Matching reads job/candidate data
-  synchronously; status-change and "Placement created" events flow over the bus
-  to payroll, notifications, and to reindex matching — so the index stays fresh
-  without coupling the write path to it.
+- **Client and Recruiter don't get their own services.** Both are thin entities
+  that earn nothing from a dedicated service. Client is owned by the Jobs
+  service. Recruiter isn't platform-owned at all — it's an Entra user, sourced
+  from Identity & Access and referenced by `RecruiterRef`. No separate service,
+  no second source of truth — resisting one-service-per-entity is the point.
+- **Sync for the read path, events for derived stores.** A user-facing read
+  (a recruiter opening an application) hits the owning service's store directly —
+  small and local. Everything *derived* is fed by events instead: Matching does
+  **not** read candidate/job data synchronously — it consumes `CandidateUpdated`
+  / `JobUpdated` off the bus into its own index and queries that, and
+  status-change / "Placement created" events flow the same way to payroll and
+  notifications. So derived stores stay fresh (eventually consistent) without
+  coupling them — or the write path — to each other.
 
 ## Event bus
 
