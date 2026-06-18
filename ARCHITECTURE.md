@@ -49,6 +49,8 @@ erDiagram
         string Title
         string Location
         ticket[] RequiredTickets
+        money PayRate
+        money ChargeRate
         date StartDate
         enum Status
     }
@@ -72,6 +74,8 @@ erDiagram
         id ApplicationId
         ref CandidateRef
         ref JobRef
+        money PayRate
+        money ChargeRate
         date StartDate
         enum Status
     }
@@ -112,6 +116,8 @@ A client has many jobs (see Job).
 - `Title` / role
 - `Location`
 - `RequiredTickets` — licences/certifications needed
+- `PayRate` — agreed rate paid to the candidate
+- `ChargeRate` — rate billed to the client (the margin is the business)
 - `StartDate`
 - `Status` — Open / Filled / Closed
 
@@ -127,9 +133,22 @@ A client has many jobs (see Job).
 - `CreatedAt`, `UpdatedAt`
 - **StatusHistory[]** — `Id`, `ApplicationId`, `FromStatus`, `ToStatus`,
   `ChangedBy`, `ChangedAt` — history of status changes
-- **Placement** — `Id`, `ApplicationId`, `CandidateRef`, `JobRef`, `StartDate`,
-  `Status` (Active / Ended) — created when an application reaches Placed; the
-  seam handed to payroll
+- **Placement** — `Id`, `ApplicationId`, `CandidateRef`, `JobRef`, `PayRate`,
+  `ChargeRate`, `StartDate`, `Status` (Active / Ended) — created when an
+  application reaches Placed; the seam handed to payroll. The rates are
+  **snapshotted** from the Job at placement time, so a later edit to the Job
+  never silently changes what someone is paid or what the client is billed.
+
+### General pool — modelled, not a new entity
+
+A candidate can apply to a **specific job** or to the **general pool** ("open to
+work"). Only the first creates a `JobApplication` — an application **always**
+references a `Job`. The pool is simply the candidate being **available and
+indexed**: `Availability` set on the Candidate, onboarding and right-to-work
+captured on `Candidate` / `Document`, and the record sitting in the matching
+index. Matching then suggests jobs; when the candidate confirms one, a
+job-specific `JobApplication` is created — same single write path, no half-formed
+applications carrying a null `JobRef`. "Candidate always applies" still holds.
 
 ### Recruiter Container
 
@@ -242,7 +261,7 @@ employer-of-record agency, these are not optional:
 
 | System | Direction | Data crossing the boundary | Wiring |
 |---|---|---|---|
-| **Payroll / pay-and-bill** | Out | `Placement` (candidate, job, start date, pay rate) | Event |
+| **Payroll / pay-and-bill** | Out | `Placement` (candidate, job, start date, pay rate, charge rate) | Event |
 | **Right-to-work & checks** (VEVO, police, ticket/licence) | Out → callback | Verification request → `RightToWork` / `Document.VerifiedStatus` result | Request + async callback |
 | **Job boards** (Seek, Indeed, LinkedIn) | Bidirectional | `Job` posts out; applications in | Out event / in webhook |
 | **Client VMS** (Fieldglass, Beeline) | Bidirectional | Jobs in; candidate submissions + status out | Sync API + status events |
@@ -300,4 +319,29 @@ job board, a second payroll for a region) is a new subscriber, not a change to
 the Applications Service. The two that can't be events — checks and e-signature,
 because they answer later — use the correlation-id callback pattern rather than
 holding a request open.
+
+## Scaling
+
+The design scales because the axes are **decoupled** — read-heavy search is a
+separate service from the write path (see Service split), so each grows on its
+own lever instead of forcing a whole-system tier-up. Four axes, and what each
+does as load grows over time:
+
+| Axis | Today | As it grows | Lever |
+|---|---|---|---|
+| **Writes** (applications) | ~170/hr — trivial | More clients/regions, still small | Azure SQL **scales up a tier** (or Hyperscale) long before sharding is ever needed; **read replicas** absorb query fan-out off the primary. The write path is not the bottleneck and isn't expected to become one. |
+| **Search** (matching) | 1.5M candidates, small index | More candidates + more recruiter queries | The real axis. **Replicas** for query volume (QPS), **partitions** only if the index outgrows one. Stateless query nodes, so this scales sideways without touching writes. |
+| **Bus** (events) | Low event volume | Fan-out widens as integrations are added | Service Bus throughput units; per-subscription concurrency. Slow consumers apply backpressure via their own queue depth — they never slow the producer. Dead-letter absorbs spikes. |
+| **Storage** (documents) | Per-candidate files | Linear with candidate growth | Blob scales effectively without limit; cheap, not a concern. |
+
+**The next bottleneck after matching** is read amplification on the
+transactional services as matching and integrations query them for fresh
+candidate/job data. The lever is already in the design: those reads are served
+from the **event-fed read model**, not by hammering the write stores — so growth
+in *readers* lands on the index, which we've already established scales on
+replicas.
+
+What we deliberately **don't** do: scale the transactional side preemptively. The
+numbers say it's tiny; spending complexity there would be optimising the wrong
+axis.
 
